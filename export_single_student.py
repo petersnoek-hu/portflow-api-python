@@ -643,7 +643,10 @@ def resolve_download_url_from_json(payload):
 
 
 def download_file(url, target_file: Path, token: str) -> bool:
-    headers = {"authorization": f"Bearer {token}"}
+    # Vooraf ondertekende (S3) URL's weigeren een extra Authorization-header.
+    headers = {}
+    if (urlparse(url).hostname or "").endswith("drieam.app"):
+        headers["authorization"] = f"Bearer {token}"
     try:
         with requests.get(url, headers=headers, timeout=30, stream=True) as response:
             if response.status_code == 401:
@@ -656,6 +659,54 @@ def download_file(url, target_file: Path, token: str) -> bool:
         return True
     except requests.exceptions.RequestException:
         return False
+
+
+def download_version_files(payload, target_dir: Path, evidence_nr: int, token: str) -> int:
+    """Download de bestanden van de laatste versie van een bewijsstuk via de preview-url API."""
+    if not isinstance(payload, dict):
+        return 0
+    version = payload.get("latest_version") or {}
+    portfolio_id = payload.get("portfolio_id") or version.get("portfolio_id")
+    downloaded = 0
+
+    for version_file in version.get("files") or []:
+        file_id = version_file.get("id")
+        if not file_id or not portfolio_id:
+            continue
+
+        response = request_with_retries(
+            f"{BASE_URL}/portfolios/{portfolio_id}/evidence-version-files/{file_id}/preview-url",
+            headers_for_token(token),
+        )
+        if not isinstance(response, requests.Response) or response.status_code != 200:
+            continue
+
+        try:
+            info = response.json()
+        except ValueError:
+            continue
+
+        download_url = info.get("download_url")
+        if not download_url:
+            continue
+
+        name = (
+            (version_file.get("file") or {}).get("file_name")
+            or info.get("display_name")
+            or f"bestand {file_id}"
+        )
+        target = target_dir / sanitize_name(f"bewijsstuk {evidence_nr} - {name}")
+        counter = 2
+        while target.exists():
+            target = target_dir / sanitize_name(
+                f"bewijsstuk {evidence_nr} - {Path(name).stem} ({counter}){Path(name).suffix}"
+            )
+            counter += 1
+
+        if download_file(download_url, target, token):
+            downloaded += 1
+
+    return downloaded
 
 
 def download_evidence_mention(mention, target_dir: Path, evidence_nr: int, token: str) -> bool:
@@ -709,6 +760,9 @@ def download_evidence_mention(mention, target_dir: Path, evidence_nr: int, token
                 payload = response.json()
             except ValueError:
                 payload = None
+
+            if download_version_files(payload, target_dir, evidence_nr, token):
+                return True
 
             attachment = resolve_download_url_from_json(payload)
             if attachment and attachment.get("url"):
@@ -983,6 +1037,92 @@ def write_index_csv(index_rows, semester_dir: Path):
             writer.writerow(row)
 
 
+def get_paginated_list(token, url):
+    headers = headers_for_token(token)
+    items = []
+    page = 1
+
+    while True:
+        response = request_with_retries(url, headers, params={"page": page, "per_page": PER_PAGE})
+        if response in (None, "TOKEN_EXPIRED"):
+            return response
+        if isinstance(response, requests.Response) and response.status_code == 404:
+            return items
+
+        data = response.json()
+        if not data:
+            break
+
+        items.extend(data)
+        if len(data) < PER_PAGE:
+            break
+        page += 1
+
+    return items
+
+
+def export_collection_evidence(token, portfolio_ids, semester_dir: Path, semester_start, semester_end, overview_lines):
+    """Exporteer bewijsstukken uit portfolio-collecties naar Collecties/<collectie>/<bewijsstuk>/."""
+    collections_dir = semester_dir / "Collecties"
+    section_lines = []
+
+    for portfolio_id in sorted(portfolio_ids):
+        collections = get_paginated_list(token, f"{BASE_URL}/portfolios/{portfolio_id}/collections")
+        if collections == "TOKEN_EXPIRED":
+            return "TOKEN_EXPIRED"
+        if not collections:
+            continue
+
+        for collection in collections:
+            collection_id = collection.get("id")
+            collection_name = str(collection.get("name") or f"collectie {collection_id}")
+
+            entries = get_paginated_list(
+                token,
+                f"{BASE_URL}/portfolios/{portfolio_id}/collections/{collection_id}/evidence",
+            )
+            if entries == "TOKEN_EXPIRED":
+                return "TOKEN_EXPIRED"
+            if not entries:
+                continue
+
+            collection_dir = collections_dir / sanitize_name(collection_name)
+            exported = 0
+
+            for position, entry in enumerate(entries, start=1):
+                evidence = entry.get("evidence") or {}
+                evidence_id = evidence.get("id")
+                if not evidence_id:
+                    continue
+
+                in_semester = date_in_semester(
+                    evidence.get("created_at"), semester_start, semester_end
+                ) or date_in_semester(
+                    evidence.get("latest_version_created_at"), semester_start, semester_end
+                )
+                if not in_semester:
+                    continue
+
+                name = str(evidence.get("name") or f"bewijsstuk {evidence_id}")
+                evidence_dir = collection_dir / sanitize_name(f"{position} - {name}")
+                evidence_dir.mkdir(parents=True, exist_ok=True)
+
+                mention = {"id": str(evidence_id), "label": name, "portfolio_id": str(portfolio_id)}
+                ok = download_evidence_mention(mention, evidence_dir, 1, token)
+                exported += 1
+                status = "gedownload" if ok else "alleen metadata"
+                section_lines.append(
+                    f"- {collection_name} / {name} ({evidence.get('latest_version_type') or 'onbekend'}): {status}"
+                )
+
+            if exported:
+                print(f"Collectie '{collection_name}': {exported} bewijsstukken")
+
+    if section_lines:
+        overview_lines.extend(["", "Collecties:", *section_lines])
+    return "OK"
+
+
 def export_student_collection(
     token,
     student_name,
@@ -1176,6 +1316,17 @@ def export_student_collection(
                     }
                 )
 
+    collections_status = export_collection_evidence(
+        token,
+        student_data["portfolio_ids"],
+        semester_dir,
+        semester_start,
+        semester_end,
+        overview_lines,
+    )
+    if collections_status == "TOKEN_EXPIRED":
+        return "TOKEN_EXPIRED"
+
     overview_file = semester_dir / "overzicht.txt"
     overview_file.write_text("\n".join(overview_lines).rstrip() + "\n", encoding="utf-8")
 
@@ -1286,6 +1437,7 @@ def main():
     print("- Evaluaties/Evaluatie N - datum - naam")
     print("- Vaardigheden/Vaardigheid 1..10 - code - naam")
     print("- Beroepsproducten/<doelnaam>")
+    print("- Collecties/<collectie>/<bewijsstuk>")
 
 
 if __name__ == "__main__":

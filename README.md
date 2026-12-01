@@ -15,6 +15,10 @@ Scripts die evaluaties van studenten ophalen uit de Portflow API (portfolio.drie
 
 De tekstbestanden `vaardigheden.txt`, `beroepstaken.txt` en `beroepsrollen.txt` zijn naslaglijsten met codes; de scripts lezen ze niet.
 
+Een volledig overzicht van alle Portflow API-endpoints die deze scripts gebruiken (met
+voorbeeldaanroepen en geanonimiseerde voorbeeldresponses, bedoeld voor hergebruik in
+een ander project) staat in [`docs/portflow-api-overzicht.md`](docs/portflow-api-overzicht.md).
+
 ## Vereisten
 
 - Python 3.10+
@@ -282,9 +286,11 @@ exports/
         Vaardigheid 10 - RE - Reflecteren/overzicht.txt
       Beroepsproducten/
         ...
+      Collecties/
+        <collectienaam>/<nr> - <bewijsstuk>/  de gedownloade bestanden (of metadata.txt bij links en tekst)
 ```
 
-Bestanden waarnaar met een `@evidence`-vermelding in een evaluatietekst wordt verwezen, krijgen een eigen submap met het bestand en alle teksten die ernaar verwijzen. Verschil tussen de twee scripts bij *Beroepsproducten*: `portflow_export_full.py` maakt één map `Software Realiseren` met een overzicht van alle niet-vaardigheidsdoelen, `export_single_student.py` een map per doel.
+Bestanden waarnaar met een `@evidence`-vermelding in een evaluatietekst wordt verwezen, krijgen een eigen submap met het bestand en alle teksten die ernaar verwijzen. Bewijsstukken in de collecties van de student (aangemaakt of bijgewerkt binnen het semester) worden onder `Collecties/` gedownload. Verschil tussen de twee scripts bij *Beroepsproducten*: `portflow_export_full.py` maakt één map `Software Realiseren` met een overzicht van alle niet-vaardigheidsdoelen, `export_single_student.py` een map per doel.
 
 ### `evaluaties.py`
 
